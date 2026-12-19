@@ -1,14 +1,67 @@
+# 内网 / 离线部署无需任何互联网访问：证书由 Caddy 本地 CA 自动签发，不触发 ACME。
+# 对外地址在 .env 里配置，见 .env.example 的 SITE_ADDRESS / BASE_URL。
 services:
   skysend:
     image: skyfay/skysend:latest
     container_name: skysend
     restart: always
     ports:
-      - "3000:3000"
+      # 只在本机回环地址暴露，外部流量统一走 caddy 的 HTTPS
+      - "127.0.0.1:3000:3000"
     volumes:
       - ./data:/data
       - ./uploads:/uploads
     environment:
-      - BASE_URL=http://localhost:3000
+      # 对外地址在 .env 里配置（BASE_URL 与 Caddy 的 SITE_ADDRESS 必须同主机）
+      - BASE_URL=${BASE_URL:-https://localhost}
+      # 置于反向代理之后，让限流、上传配额读到真实客户端 IP
+      - TRUST_PROXY=true
       # All environment variables: https://docs.skysend.app/user-guide/configuration/environment-variables
       # There are a lot of customization options available, so make sure to check the documentation for more details.
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: skysend-caddy
+    restart: always
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - SITE_ADDRESS=${SITE_ADDRESS:-localhost}
+      # 访问首页等应用页面时的 Basic Auth 账号，改密码只需改这里（或 .env）后重启容器
+      # 分享链接（/file、/note 等）不走 Basic Auth，收件人可直接打开
+      - BASIC_AUTH_USER=${BASIC_AUTH_USER:-admin}
+      - BASIC_AUTH_PASSWORD=${BASIC_AUTH_PASSWORD:-admin@1234}
+    # 首启动时 Caddy 会自动创建本地 CA 并签发证书（含 IP 证书），全程离线
+    # Caddyfile 里只写 bcrypt 哈希，哈希在容器启动时由上面的环境变量现算
+    entrypoint: /bin/sh -c
+    command:
+      - |
+        HASH="$$(caddy hash-password --plaintext "$$BASIC_AUTH_PASSWORD")"
+        cat > /etc/caddy/Caddyfile <<EOF
+        $${SITE_ADDRESS} {
+            tls internal
+
+            # 分享链接和它依赖的静态资源 / API 免密，否则收件人打不开
+            @protected {
+                not path /file/* /note/* /d/* /inbox/* /request/* /assets/* /api/* /branding/* /download-sw.js /theme-init.js /manifest.webmanifest /robots.txt /favicon.svg /logo.svg /logo.png /apple-touch-icon.png /pwa-192x192.png /pwa-512x512.png /.well-known/*
+            }
+
+            basic_auth @protected {
+                $${BASIC_AUTH_USER} $$HASH
+            }
+
+            reverse_proxy skysend:3000
+        }
+        EOF
+        exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+    volumes:
+      # 保存自动生成的 CA 与证书，重建容器后浏览器无需重新信任
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - skysend
+
+volumes:
+  caddy_data:
+  caddy_config:

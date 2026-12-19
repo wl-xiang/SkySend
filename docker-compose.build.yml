@@ -71,11 +71,61 @@ services:
     environment:
       - SITE_ADDRESS=${SITE_ADDRESS:-localhost}
     volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - ./volumes/caddy/data:/data
       - ./volumes/caddy/config:/config
+    configs:
+      - source: caddyfile
+        target: /etc/caddy/Caddyfile
     depends_on:
       skysend:
         condition: service_started
       auth:
         condition: service_healthy
+
+configs:
+  # 内联的 Caddy 配置：compose 会把 $$ 还原成 $，所以下面写 {$$SITE_ADDRESS}，
+  # 实际交给 Caddy 的仍是 {$SITE_ADDRESS}，由 Caddy 从环境变量展开站点地址。
+  caddyfile:
+    content: |
+      # Caddy front door for the docker-compose setup.
+      #
+      # TLS uses Caddy's local CA, so the instance works offline. The certificates
+      # live in ./volumes/caddy and survive a container rebuild.
+      #
+      # Share links (/file, /note, /d, /inbox, /request) and the API those pages call
+      # stay public. Everything else, including client-side navigation inside the SPA,
+      # goes through the login gate in the `auth` service.
+
+      {$$SITE_ADDRESS} {
+        tls internal
+
+        # The login gate itself: the form, logout, the forward_auth endpoint and the
+        # status endpoint the frontend asks after a client-side route change.
+        @auth path /login /logout /auth/check /auth/status /auth/me
+        handle @auth {
+          reverse_proxy auth:8080
+        }
+
+        # Share links and everything a recipient needs to open them.
+        @share path /file/* /note/* /d/* /inbox/* /request/*
+        handle @share {
+          reverse_proxy skysend:3000
+        }
+
+        # Vite assets, PWA files and the custom branding folder.
+        @static path /assets/* /branding/* /.well-known/* /download-sw.js /theme-init.js /manifest.webmanifest /site.webmanifest /robots.txt /favicon.ico /favicon.svg /logo.svg /logo.png /apple-touch-icon.png /pwa-192x192.png /pwa-512x512.png
+        handle @static {
+          reverse_proxy skysend:3000
+        }
+
+        # App pages and every write API. The auth service also lets the public share
+        # API through, so a recipient can still download files and upload into a
+        # file request without an account.
+        handle {
+          forward_auth auth:8080 {
+            uri /auth/check
+            copy_headers X-Auth-User
+          }
+          reverse_proxy skysend:3000
+        }
+      }

@@ -14,6 +14,13 @@ import { cn } from "@/lib/utils";
 /** Built-in logo shipped with the frontend build. */
 const DEFAULT_LOGO = "/logo.svg";
 
+/**
+ * Whether this instance runs the docker-compose login gate. "unknown" until the
+ * first answer, "absent" for deployments without the gate (the request then
+ * falls through to the SPA), which disables the check for the rest of the page.
+ */
+let authGateState: "unknown" | "present" | "absent" = "unknown";
+
 const GITHUB_PATH =
   "M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.531 1.032 1.531 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z";
 
@@ -24,6 +31,8 @@ export function Layout() {
   const { user, isLoggedIn, loading: authLoading, logout } = useAuth(config ?? null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
+  // The login gate in front of the app (docker-compose auth service), when present.
+  const [gateUser, setGateUser] = useState<string | null>(null);
 
   // A misconfigured CUSTOM_LOGO or an unreachable external host would otherwise
   // leave a broken image in the header, so fall back to the built-in logo.
@@ -60,6 +69,41 @@ export function Layout() {
 
   // Not on the page of a share link, see useUnseenUploads.
   const onShareLink = /^\/(file|note|request|d)\//.test(location.pathname);
+  // Share pages a recipient may open without an account, the inbox included.
+  const onPublicSharePage = /^\/(file|note|request|d|inbox)\//.test(location.pathname);
+
+  // Caddy's forward_auth gate sees document requests, but not client-side route
+  // changes: a recipient who opens a share link and then clicks "Share" would get
+  // the app without a page load. Ask the gate after every route change; a 401 on
+  // a private page sends the browser to /login. Share pages only learn whether a
+  // session exists, so they keep working without one. Without the gate
+  // /auth/status is the SPA fallback, and the check disables itself.
+  useEffect(() => {
+    if (!config || config.oidcEnabled || authGateState === "absent") {
+      return;
+    }
+    let cancelled = false;
+    fetch("/auth/status", { credentials: "same-origin", cache: "no-store" })
+      .then((res) => {
+        if (res.headers.get("X-Auth-Gate") !== "1") {
+          authGateState = "absent";
+          return;
+        }
+        authGateState = "present";
+        const user = res.headers.get("X-Auth-User");
+        setGateUser(user);
+        if (!cancelled && res.status === 401 && !onPublicSharePage) {
+          const next = `${location.pathname}${location.search}`;
+          window.location.replace(`/login?next=${encodeURIComponent(next)}`);
+        }
+      })
+      .catch(() => {
+        // The gate is unreachable; let the app render instead of redirect-looping.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [config, onPublicSharePage, location.pathname, location.search]);
   const unseen = useUnseenUploads(Boolean(config?.fileRequestsEnabled) && !onShareLink);
   // A dot beside My Links, which lists the requests, while uploads wait that no inbox here
   // has shown yet.
@@ -108,7 +152,7 @@ export function Layout() {
     </Tooltip>
   );
 
-  const logoutButton = oidcEnabled && isLoggedIn && (
+  const logoutButton = (oidcEnabled && isLoggedIn) || (!oidcEnabled && gateUser) ? (
     authLoading ? (
       <Skeleton className="h-9 w-9 rounded-full" />
     ) : (
@@ -116,7 +160,10 @@ export function Layout() {
         <TooltipTrigger asChild>
           <button
             type="button"
-            onClick={logout}
+            onClick={() => {
+              if (oidcEnabled) logout();
+              else window.location.href = "/logout";
+            }}
             aria-label={t("auth.logout")}
             className="inline-flex h-9 w-9 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
           >
@@ -124,11 +171,11 @@ export function Layout() {
           </button>
         </TooltipTrigger>
         <TooltipContent side="bottom">
-          {user?.name} · {t("auth.logout")}
+          {oidcEnabled ? user?.name : gateUser} · {t("auth.logout")}
         </TooltipContent>
       </Tooltip>
     )
-  );
+  ) : null;
 
   // overflow-clip keeps the glow of a page from widening or lengthening it. Unlike hidden it
   // makes no scroll container, so the sticky header keeps working.
@@ -234,7 +281,7 @@ export function Layout() {
                 <Settings className="h-4 w-4" />
                 {t("nav.settings")}
               </Link>
-              {oidcEnabled && isLoggedIn && (
+              {((oidcEnabled && isLoggedIn) || (!oidcEnabled && gateUser)) && (
                 <>
                   <div className="-mx-1.5 my-1.5 h-px bg-border" />
                   {authLoading ? (
@@ -244,11 +291,17 @@ export function Layout() {
                   ) : (
                     <button
                       type="button"
-                      onClick={() => { logout(); setMobileMenuOpen(false); }}
+                      onClick={() => {
+                        if (oidcEnabled) logout();
+                        else window.location.href = "/logout";
+                        setMobileMenuOpen(false);
+                      }}
                       className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
                     >
                       <LogOut className="h-4 w-4" />
-                      <span className="max-w-40 truncate">{user?.name}</span>
+                      <span className="max-w-40 truncate">
+                        {oidcEnabled ? user?.name : gateUser}
+                      </span>
                     </button>
                   )}
                 </>

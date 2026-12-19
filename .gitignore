@@ -11,6 +11,7 @@ build/
 
 # Data (runtime)
 data/
+volumes/
 *.db
 *.db-journal
 *.db-wal

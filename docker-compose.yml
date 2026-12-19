@@ -1,16 +1,22 @@
 # 内网 / 离线部署无需任何互联网访问：证书由 Caddy 本地 CA 自动签发，不触发 ACME。
 # 对外地址在 .env 里配置，见 .env.example 的 SITE_ADDRESS / BASE_URL。
+#
+# 鉴权：所有应用页面和写操作 API 都经过 auth 服务的 forward_auth 检查。
+# 分享链接（/file、/note、/inbox、/request）及其依赖的 API 保持公开，
+# 收件人无需登录即可下载或上传。
 services:
   skysend:
+    # 服务端鉴权与本镜像无关；但分享页内切换功能时的前端跳转包含在本仓库的
+    # 前端代码里，需要该体验时请用 docker-compose.build.yml 从源码构建。
     image: skyfay/skysend:latest
     container_name: skysend
     restart: always
-    ports:
-      # 只在本机回环地址暴露，外部流量统一走 caddy 的 HTTPS
-      - "127.0.0.1:3000:3000"
+    # 不映射到宿主机端口，避免绕过 Caddy 的登录鉴权直接访问应用
+    expose:
+      - "3000"
     volumes:
-      - ./data:/data
-      - ./uploads:/uploads
+      - ./volumes/skysend/data:/data
+      - ./volumes/skysend/uploads:/uploads
     environment:
       # 对外地址在 .env 里配置（BASE_URL 与 Caddy 的 SITE_ADDRESS 必须同主机）
       - BASE_URL=${BASE_URL:-https://localhost}
@@ -18,6 +24,36 @@ services:
       - TRUST_PROXY=true
       # All environment variables: https://docs.skysend.app/user-guide/configuration/environment-variables
       # There are a lot of customization options available, so make sure to check the documentation for more details.
+
+  auth:
+    build:
+      context: .
+      dockerfile: auth/Dockerfile
+    image: skysend-auth:local
+    container_name: skysend-auth
+    restart: always
+    expose:
+      - "8080"
+    volumes:
+      # SQLite 数据库：./volumes/auth/auth.db
+      - ./volumes/auth:/data
+    environment:
+      # 首次启动时创建该账号，之后修改环境变量不会覆盖已有账号。
+      # 要重置密码，删除 ./volumes/auth 后重建容器。
+      - AUTH_ADMIN_USER=${AUTH_ADMIN_USER:-admin}
+      - AUTH_ADMIN_PASSWORD=${AUTH_ADMIN_PASSWORD:-admin@1234}
+      # 不勾选“记住我”时会话时长（小时）
+      - AUTH_SESSION_HOURS=${AUTH_SESSION_HOURS:-12}
+      # 勾选“记住我”后的登录态时长（天）
+      - AUTH_REMEMBER_DAYS=${AUTH_REMEMBER_DAYS:-30}
+      # Caddy 使用 HTTPS，Cookie 必须带 Secure
+      - AUTH_COOKIE_SECURE=${AUTH_COOKIE_SECURE:-true}
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
 
   caddy:
     image: caddy:2-alpine
@@ -28,40 +64,13 @@ services:
       - "443:443"
     environment:
       - SITE_ADDRESS=${SITE_ADDRESS:-localhost}
-      # 访问首页等应用页面时的 Basic Auth 账号，改密码只需改这里（或 .env）后重启容器
-      # 分享链接（/file、/note 等）不走 Basic Auth，收件人可直接打开
-      - BASIC_AUTH_USER=${BASIC_AUTH_USER:-admin}
-      - BASIC_AUTH_PASSWORD=${BASIC_AUTH_PASSWORD:-admin@1234}
-    # 首启动时 Caddy 会自动创建本地 CA 并签发证书（含 IP 证书），全程离线
-    # Caddyfile 里只写 bcrypt 哈希，哈希在容器启动时由上面的环境变量现算
-    entrypoint: /bin/sh -c
-    command:
-      - |
-        HASH="$$(caddy hash-password --plaintext "$$BASIC_AUTH_PASSWORD")"
-        cat > /etc/caddy/Caddyfile <<EOF
-        $${SITE_ADDRESS} {
-            tls internal
-
-            # 分享链接和它依赖的静态资源 / API 免密，否则收件人打不开
-            @protected {
-                not path /file/* /note/* /d/* /inbox/* /request/* /assets/* /api/* /branding/* /download-sw.js /theme-init.js /manifest.webmanifest /robots.txt /favicon.svg /logo.svg /logo.png /apple-touch-icon.png /pwa-192x192.png /pwa-512x512.png /.well-known/*
-            }
-
-            basic_auth @protected {
-                $${BASIC_AUTH_USER} $$HASH
-            }
-
-            reverse_proxy skysend:3000
-        }
-        EOF
-        exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
     volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
       # 保存自动生成的 CA 与证书，重建容器后浏览器无需重新信任
-      - caddy_data:/data
-      - caddy_config:/config
+      - ./volumes/caddy/data:/data
+      - ./volumes/caddy/config:/config
     depends_on:
-      - skysend
-
-volumes:
-  caddy_data:
-  caddy_config:
+      skysend:
+        condition: service_started
+      auth:
+        condition: service_healthy

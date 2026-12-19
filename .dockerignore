@@ -11,8 +11,12 @@ node_modules
 !CONTRIBUTING.md
 data
 uploads
+volumes
 **/data/db
 **/data/uploads
+**/*.db
+**/*.db-*
+auth/skysend-auth
 test
 docs
 changelog
